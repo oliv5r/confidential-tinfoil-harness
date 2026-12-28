@@ -160,7 +160,8 @@ func (s *Store) handleBunkerDeletions(w http.ResponseWriter, r *http.Request, cb
 }
 
 func (cb *ChatBunkers) renew(b *ChatBunker) {
-	lease := time.Now().Add(5 * time.Minute).UTC()
+	const chatBunkerLease = 7 * time.Minute
+	lease := time.Now().Add(chatBunkerLease).UTC()
 	b.LeaseExpiresAt = &lease
 	b.Renewals++
 }

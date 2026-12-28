@@ -188,12 +188,19 @@ func (b *runBunker) run(ctx context.Context, args bashArguments) (bunker.Result,
 		commandCtx, cancel := context.WithTimeoutCause(ctx, b.timeout, errCommandTimeout)
 		defer cancel()
 		result, err = session.RunCommand(commandCtx, b.chatID, args.Script, mounts...)
+		b.observeCommand(result, err)
 		if err != nil && ctx.Err() == nil && errors.Is(context.Cause(commandCtx), errCommandTimeout) {
 			return errCommandTimeout
 		}
 		return err
 	})
 	return result, err
+}
+
+func (b *runBunker) observeCommand(result bunker.Result, err error) {
+	if err == nil && result.ExitCode == 0 {
+		b.firstCommand.Do(func() { b.metrics.BunkerFirstCommand(b.admittedAt) })
+	}
 }
 
 // remoteBashResult is a command's result as the model reads it, within

@@ -151,6 +151,8 @@ type fakeGitHub struct {
 	fail      error
 	fetches   int
 	verified  int
+	onImage   func()
+	onFetch   func(string)
 }
 
 func provenanceKey(repo, workflow, ref string, digest [32]byte) string {
@@ -161,6 +163,9 @@ func (g *fakeGitHub) FetchReleaseAsset(ctx context.Context, repo, tag, name stri
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.fetches++
+	if g.onFetch != nil {
+		g.onFetch(tag)
+	}
 	if g.fail != nil {
 		return nil, g.fail
 	}
@@ -177,6 +182,9 @@ func (g *fakeGitHub) VerifyProvenance(ctx context.Context, repo, workflow, ref s
 	g.verified++
 	if !g.attested[provenanceKey(repo, workflow, ref, digest)] {
 		return errors.New("release has no attestations")
+	}
+	if g.onImage != nil && hex.EncodeToString(digest[:]) == releaseImage {
+		g.onImage()
 	}
 	return nil
 }
@@ -405,6 +413,58 @@ func TestConnectRefusesABunkerThatIsNotItsRelease(t *testing.T) {
 	}
 	if _, err := r.remote.Connect(context.Background(), r.caller, r.keys, testSealed); code(err) != "BUNKER_UNAVAILABLE" || r.fake.count() != 0 {
 		t.Fatalf("a replayed document: %v, %d handshakes", err, r.fake.count())
+	}
+}
+
+func TestConnectPreparesAReplacementReleaseDuringBoot(t *testing.T) {
+	const replacement = "v0.1.62"
+	r := newRig(t, nil)
+	r.cp.ChatBunkers.StartAs = "starting"
+	r.github.publish(sandboxRepo, replacement, readTestdata(t, "tinfoil-config.yml"), releaseImage)
+	r.github.onFetch = func(tag string) {
+		r.cp.ChatBunkers.Mu.Lock()
+		defer r.cp.ChatBunkers.Mu.Unlock()
+		b := r.cp.ChatBunkers.Bunkers[r.caller.AccountID()]
+		if tag == testTag {
+			b.Tag = replacement
+		} else if tag == replacement {
+			b.Status = "running"
+		}
+	}
+	s := r.connect(t.Context())
+	defer s.Close()
+	if got := s.Attestation().Release; got != replacement || r.github.fetches != 2 {
+		t.Fatalf("connected to %s after %d release fetches", got, r.github.fetches)
+	}
+}
+
+func TestConnectPreparesReleaseDuringBootAndChecksTheRunningConfig(t *testing.T) {
+	for _, change := range []bool{false, true} {
+		r := newRig(t, nil)
+		r.cp.ChatBunkers.StartAs = "starting"
+		r.github.onImage = func() {
+			r.cp.ChatBunkers.Mu.Lock()
+			defer r.cp.ChatBunkers.Mu.Unlock()
+			b := r.cp.ChatBunkers.Bunkers[r.caller.AccountID()]
+			b.Status = "running"
+			if change {
+				b.ConfigName = configName("different configuration")
+			}
+		}
+		session, err := r.remote.Connect(t.Context(), r.caller, r.keys, testSealed)
+		if change {
+			if code(err) != "BUNKER_UNAVAILABLE" || r.fake.count() != 0 {
+				t.Fatalf("changed configuration: %v, %d handshakes", err, r.fake.count())
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		session.Close()
+		if r.github.fetches != 1 || r.github.verified != 2 {
+			t.Fatalf("cold start: %d fetches and %d provenance checks", r.github.fetches, r.github.verified)
+		}
 	}
 }
 
