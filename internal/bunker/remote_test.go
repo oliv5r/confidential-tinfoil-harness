@@ -22,6 +22,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -1153,5 +1154,95 @@ func TestResearchSourceStagingAndCleanup(t *testing.T) {
 	}
 	if listed, err := s.ResearchSources(ctx, chat2); err != nil || len(listed) != 0 {
 		t.Fatalf("ResearchSources chat2 after DeleteAllChats = %v, %v", listed, err)
+	}
+}
+
+func TestConcurrentSubtaskCancellationPreservesSiblingSubtasks(t *testing.T) {
+	needs(t, "/usr/bin/timeout")
+	r := newRig(t, nil)
+	ctx := context.Background()
+	s := r.connect(ctx)
+	defer s.Close()
+	if _, err := s.RunSubtaskCommand(ctx, chat1, "missing", "true"); err == nil {
+		t.Fatal("RunSubtaskCommand ran in a chat with no directory")
+	}
+	if err := s.CreateChat(ctx, chat1); err != nil {
+		t.Fatal(err)
+	}
+	outside := filepath.Join(r.fake.root, "outside-subtask")
+	if err := os.MkdirAll(outside, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.RunCommand(ctx, chat1, "mkdir -p subtasks && ln -s "+shellQuote(outside)+" subtasks/escaped"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.RunSubtaskCommand(ctx, chat1, "escaped", "true"); err == nil {
+		t.Fatal("RunSubtaskCommand accepted a symlinked subtask directory escaping the chat")
+	}
+
+	tmp := t.TempDir()
+	for len(r.fake.started) > 0 {
+		<-r.fake.started
+	}
+	for len(r.fake.ended) > 0 {
+		<-r.fake.ended
+	}
+
+	openFIFO := func(name string) (string, *os.File) {
+		p := filepath.Join(tmp, name)
+		if err := syscall.Mkfifo(p, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		f, err := os.OpenFile(p, os.O_RDWR, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { f.Close() })
+		return p, f
+	}
+	siblingReady, siblingReadyPipe := openFIFO("sibling-ready.fifo")
+	cancelledReady, cancelledReadyPipe := openFIFO("cancelled-ready.fifo")
+	siblingGate, siblingPipe := openFIFO("sibling.fifo")
+	cancelledGate, _ := openFIFO("cancelled.fifo")
+
+	subCtx, cancelSub := context.WithCancel(ctx)
+	defer cancelSub()
+
+	type outcome struct {
+		res Result
+		err error
+	}
+	siblingDone := make(chan outcome, 1)
+	cancelledDone := make(chan error, 1)
+
+	go func() {
+		res, err := s.RunSubtaskCommand(ctx, chat1, "sibling", "printf '1' > "+shellQuote(siblingReady)+" && IFS= read -r line < "+shellQuote(siblingGate)+" && printf '%s' \"$line\"")
+		siblingDone <- outcome{res, err}
+	}()
+	go func() {
+		_, err := s.RunSubtaskCommand(subCtx, chat1, "cancelled", "printf '1' > "+shellQuote(cancelledReady)+" && IFS= read -r _ < "+shellQuote(cancelledGate))
+		cancelledDone <- err
+	}()
+
+	var one [1]byte
+	if _, err := io.ReadFull(siblingReadyPipe, one[:]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.ReadFull(cancelledReadyPipe, one[:]); err != nil {
+		t.Fatal(err)
+	}
+	cancelSub()
+
+	if err := <-cancelledDone; !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled subtask err = %v, want context.Canceled", err)
+	}
+	<-r.fake.ended
+
+	if _, err := siblingPipe.WriteString("sibling-ok\n"); err != nil {
+		t.Fatal(err)
+	}
+	got := <-siblingDone
+	if got.err != nil || string(got.res.Stdout) != "sibling-ok" {
+		t.Fatalf("sibling subtask = %q, err = %v; want sibling-ok without connection loss", got.res.Stdout, got.err)
 	}
 }

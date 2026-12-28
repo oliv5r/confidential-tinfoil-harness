@@ -54,9 +54,9 @@ type Call struct {
 	Mounts []bunker.ReadOnlyMount
 }
 
-// Command is a RunCommand as the stub's Command answers it.
+// Command is a RunCommand or RunSubtaskCommand as the stub's Answer answers it.
 type Command struct {
-	Account, ChatID, Script string
+	Account, ChatID, SubtaskID, Script string
 }
 
 // Stub is a bunker.Client whose Bunkers live in memory, one per chat
@@ -519,35 +519,37 @@ func (x *session) DeleteAllChats(ctx context.Context) error {
 	return nil
 }
 
+func checkProjectMounts(b *fakeBunker, mounts []bunker.ReadOnlyMount) error {
+	if len(mounts) == 0 {
+		return nil
+	}
+	mounted := make(map[string]bool, len(mounts))
+	for _, m := range mounts {
+		if _, pathErr := bunker.ProjectInputPath(m.ProjectKey, m.VersionKey, m.SourceName); pathErr != nil {
+			return pathErr
+		}
+		if _, dstErr := bunker.SandboxProjectPath(m.MountName); dstErr != nil {
+			return dstErr
+		}
+		if mounted[m.MountName] {
+			return fmt.Errorf("bunkerstub: duplicate mount %q", m.MountName)
+		}
+		if _, ok := b.projects[m.ProjectKey][m.VersionKey][m.SourceName]; !ok {
+			return fmt.Errorf("bunkerstub: missing project mount %s/%s/%s: %w", m.ProjectKey, m.VersionKey, m.SourceName, fs.ErrNotExist)
+		}
+		mounted[m.MountName] = true
+	}
+	return nil
+}
+
 func (x *session) RunCommand(ctx context.Context, chatID, script string, mounts ...bunker.ReadOnlyMount) (bunker.Result, error) {
 	x.stub.mu.Lock()
 	b, err := x.open(ctx, Call{Op: "RunCommand", ChatID: chatID, Script: script, Mounts: slices.Clone(mounts)})
 	if err == nil {
 		_, err = chat(b, chatID)
 	}
-	var mounted map[string][]byte
-	if err == nil && len(mounts) > 0 {
-		mounted = make(map[string][]byte, len(mounts))
-		for _, m := range mounts {
-			if _, pathErr := bunker.ProjectInputPath(m.ProjectKey, m.VersionKey, m.SourceName); pathErr != nil {
-				err = pathErr
-				break
-			}
-			if _, dstErr := bunker.SandboxProjectPath(m.MountName); dstErr != nil {
-				err = dstErr
-				break
-			}
-			if _, dup := mounted[m.MountName]; dup {
-				err = fmt.Errorf("bunkerstub: duplicate mount %q", m.MountName)
-				break
-			}
-			data, ok := b.projects[m.ProjectKey][m.VersionKey][m.SourceName]
-			if !ok {
-				err = fmt.Errorf("bunkerstub: missing project mount %s/%s/%s: %w", m.ProjectKey, m.VersionKey, m.SourceName, fs.ErrNotExist)
-				break
-			}
-			mounted[m.MountName] = slices.Clone(data)
-		}
+	if err == nil {
+		err = checkProjectMounts(b, mounts)
 	}
 	answer := x.stub.Answer
 	x.stub.mu.Unlock()
@@ -566,6 +568,59 @@ func (x *session) RunCommand(ctx context.Context, chatID, script string, mounts 
 		return bunker.Result{}, fmt.Errorf("bunkerstub: the Bunker stopped while the command ran: %w: %w", bunker.ErrUnavailable, bunker.ErrInterrupted)
 	}
 	return result, err
+}
+
+func (x *session) RunSubtaskCommand(ctx context.Context, chatID, subtaskID, script string, mounts ...bunker.ReadOnlyMount) (bunker.Result, error) {
+	if err := bunker.CheckSubtaskID(subtaskID); err != nil {
+		return bunker.Result{}, err
+	}
+	x.stub.mu.Lock()
+	b, err := x.open(ctx, Call{Op: "RunSubtaskCommand", ChatID: chatID, Path: subtaskID, Script: script, Mounts: slices.Clone(mounts)})
+	if err == nil {
+		_, err = chat(b, chatID)
+	}
+	if err == nil {
+		err = checkProjectMounts(b, mounts)
+	}
+	answer := x.stub.Answer
+	x.stub.mu.Unlock()
+	if err != nil {
+		return bunker.Result{}, err
+	}
+	if answer == nil {
+		return bunker.Result{Stdout: []byte{}, Stderr: []byte{}}, nil
+	}
+	result, err := answer(ctx, Command{Account: x.account, ChatID: chatID, SubtaskID: subtaskID, Script: script})
+	x.stub.mu.Lock()
+	defer x.stub.mu.Unlock()
+	if b := x.stub.bunkers[x.account]; err == nil && (b == nil || b.generation != x.generation) {
+		return bunker.Result{}, fmt.Errorf("bunkerstub: the Bunker stopped while the command ran: %w: %w", bunker.ErrUnavailable, bunker.ErrInterrupted)
+	}
+	return result, err
+}
+
+func (x *session) PutSubtaskFile(ctx context.Context, chatID, subtaskID, name string, r io.Reader) error {
+	if _, err := bunker.SubtaskFilePath(chatID, subtaskID, name); err != nil {
+		return err
+	}
+	clean, _ := bunker.CleanPath(name)
+	rel := "subtasks/" + subtaskID + "/" + clean
+	data, readErr := io.ReadAll(r)
+	x.stub.mu.Lock()
+	defer x.stub.mu.Unlock()
+	b, err := x.open(ctx, Call{Op: "PutSubtaskFile", ChatID: chatID, Path: rel})
+	if err != nil {
+		return err
+	}
+	if readErr != nil {
+		return readErr
+	}
+	files, err := chat(b, chatID)
+	if err != nil {
+		return err
+	}
+	files[rel] = data
+	return nil
 }
 
 func (x *session) PutFile(ctx context.Context, chatID, name string, r io.Reader) error {
