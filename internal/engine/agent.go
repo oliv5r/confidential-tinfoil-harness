@@ -68,7 +68,8 @@ const (
 	lengthFinish = "length"
 )
 
-func (eng *Engine) loop(ctx context.Context, out *Stream, req *Request, m *inference.Model, steerer *researchSteerer) error {
+func (eng *Engine) loop(ctx context.Context, r *Run, req *Request, m *inference.Model) error {
+	out, steerer := r.out, r.steerer
 	defer steerer.close()
 	runBudget := eng.RunTimeoutDuration()
 	deadline := req.startedAt.Add(runBudget)
@@ -108,7 +109,7 @@ func (eng *Engine) loop(ctx context.Context, out *Stream, req *Request, m *infer
 		return fmt.Errorf("tools: %w", err)
 	}
 	searching := set.search != nil
-	conversation, err := fitted(ctx, req, searching, defs)
+	conversation, err := eng.openingPrompt(ctx, r, req, defs)
 	// A conversation that leaves the apps' tools no room, even once it is
 	// compacted, is answered without them: the turn was admitted before the
 	// run knew what its apps offer.
@@ -117,15 +118,10 @@ func (eng *Engine) loop(ctx context.Context, out *Stream, req *Request, m *infer
 		if defs, err = offer(set, req.rendered); err != nil {
 			return fmt.Errorf("tools: %w", err)
 		}
-		conversation, err = fitted(ctx, req, searching, defs)
+		conversation, err = eng.openingPrompt(ctx, r, req, defs)
 	}
 	if err != nil {
 		return err
-	}
-	if req.apps != nil {
-		out.mu.Lock()
-		out.appUsage = req.usage
-		out.mu.Unlock()
 	}
 	// The run's own exchange follows the history it starts from.
 	history := len(conversation)
