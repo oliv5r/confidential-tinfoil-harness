@@ -54,14 +54,20 @@ var sandboxRoot = []string{"/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", 
 // HOME and LANG, which --clearenv leaves out and without which the pack's
 // tools are unreachable or read non-ASCII text as bytes. Its root is a tmpfs
 // holding only sandboxRoot, read-only, a fresh /proc and /dev, empty tmpfs
-// /tmp, /var (with /var/tmp), /run and /home, and the chat's own directory,
-// the only place it writes that outlives it, unless writable is false,
-// which binds it read-only. The root itself is remounted read-only, so the
-// paths between, such as /workspace, take no files either. HOME is the sandbox's /tmp, so programs'
+// /tmp, /var (with /var/tmp), /run and /home, any archived research sources
+// bound read-only at /workspace/sources and project inputs at
+// /workspace/project, and the chat's own directory, the only place it writes
+// that outlives it, unless writable is false, which binds it read-only. The
+// root itself is remounted read-only, so the paths between, such as
+// /workspace, take no files either. HOME is the sandbox's /tmp, so programs'
 // dotfiles do not land among the chat's files. The command after "--" ends
 // the script, read from stdin, at timeout.
 func SandboxArgs(chatID string, timeout time.Duration, writable bool, mounts ...ReadOnlyMount) ([]string, error) {
 	dir, err := ChatDir(chatID)
+	if err != nil {
+		return nil, err
+	}
+	sourceDir, err := ResearchSourceDir(chatID)
 	if err != nil {
 		return nil, err
 	}
@@ -84,6 +90,7 @@ func SandboxArgs(chatID string, timeout time.Duration, writable bool, mounts ...
 		"--proc", "/proc", "--dev", "/dev",
 		"--tmpfs", "/tmp", "--tmpfs", "/var", "--dir", "/var/tmp", "--tmpfs", "/run", "--tmpfs", "/home",
 		bind, dir, dir,
+		"--ro-bind-try", sourceDir, SandboxSourcesDir,
 	)
 	if len(mounts) > 0 {
 		args = append(args, "--dir", SandboxProjectDir)

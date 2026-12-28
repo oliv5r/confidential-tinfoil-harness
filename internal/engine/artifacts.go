@@ -22,8 +22,9 @@ const (
 	readArtifactTool  = "read_artifact"
 	// foundArtifacts is the most artifacts a search names.
 	foundArtifacts = 20
-	// maxArtifactRead bounds the source the model reads of an artifact, so
-	// that a long document can still be revised whole.
+	// maxArtifactRead bounds the source the model reads inline of an artifact,
+	// so smaller-window models stay within budget; Bunker runs also stage the
+	// full file on disk at bunkerPath (up to maxCopiedFile).
 	maxArtifactRead = 120000
 	// compactArtifactReplayThreshold keeps tiny artifacts (short diagrams or
 	// snippets) inline on Bunker turns so follow-up questions need not wake
