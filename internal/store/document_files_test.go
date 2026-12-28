@@ -5,12 +5,141 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
 
+	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/controlplane"
+	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/controlplane/cpstub"
 	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/domain"
+	"github.com/tinfoilsh/confidential-tinfoil-harness/internal/observability"
 )
+
+func TestDocumentMetricsCountOperationsWithoutDocumentDetails(t *testing.T) {
+	h := newRowsHarness(t)
+	ctx := t.Context()
+	metrics := func() *observability.Metrics {
+		return observability.New(func() (int, int, int) { return 0, 0, 0 }, func() int { return 0 })
+	}
+	worker, front := metrics(), metrics()
+	h.rows.DocumentMetrics, h.store.DocumentMetrics = worker, worker
+	var events []observability.Event
+	worker.Forward = func(e observability.Event) {
+		events = append(events, e)
+		front.Apply(e)
+	}
+	const project = "private-project"
+	const changed = project + "/private-first"
+	for _, id := range []string{changed, project + "/private-second", project + "/private-third"} {
+		h.push(t, "project_document", id, `{"filename":"private.txt","content":"private text"}`)
+		if id != project+"/private-third" {
+			blob := h.stored("project_document", id)
+			blob.DocumentCard = nil
+			h.cp.SetBlob("project_document", id, blob)
+		}
+	}
+	// One revision moves after the listing has read both bodies but before
+	// the control plane accepts their metadata.
+	h.cp.CaptureHeaders = func(r *http.Request) {
+		if r.URL.Path == controlplane.DocumentCardsPath {
+			h.cp.Mu.Lock()
+			h.cp.Blobs[cpstub.Key("project_document", changed)].ETag++
+			h.cp.Mu.Unlock()
+		}
+	}
+	list := func() {
+		t.Helper()
+		snapshot, err := h.store.ProjectSnapshot(ctx, h.p, project)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if docs, err := h.store.ProjectDocumentSummaries(ctx, h.p, h.key, snapshot); err != nil || len(docs) != 3 {
+			t.Fatalf("a missed write interrupted the catalog: %v", err)
+		}
+	}
+	list()
+	list()
+	h.cp.Mu.Lock()
+	h.cp.CaptureHeaders = nil
+	h.cp.Blobs[cpstub.Key("project_document", changed)].DocumentCard = []byte("private broken card")
+	h.cp.Mu.Unlock()
+	list()
+	list()
+	save := observability.Event{Kind: "document_index_write", Scope: "save", Outcome: "indexed"}
+	want := []observability.Event{
+		save, save, save,
+		{Kind: "document_catalog", Catalog: &observability.DocumentCatalog{IndexHit: true, Missing: true}},
+		{Kind: "document_index_write", Scope: "backfill", Outcome: "partial"},
+		{Kind: "document_catalog", Catalog: &observability.DocumentCatalog{CacheHit: true, Missing: true}},
+		{Kind: "document_index_write", Scope: "backfill", Outcome: "rejected"},
+		{Kind: "document_catalog", Catalog: &observability.DocumentCatalog{CacheHit: true, Invalid: true}},
+		{Kind: "document_index_write", Scope: "backfill", Outcome: "indexed"},
+		{Kind: "document_catalog", Catalog: &observability.DocumentCatalog{CacheHit: true}},
+	}
+	worker.ObserveDocumentWrite("private-operation", "indexed")
+	worker.ObserveDocumentWrite("save", "private-error")
+	if !reflect.DeepEqual(events, want) {
+		t.Fatal("worker forwarded unexpected indexing data")
+	}
+	front.Apply(observability.Event{Kind: save.Kind, Scope: "private-operation", Outcome: save.Outcome})
+	front.Apply(observability.Event{Kind: save.Kind, Scope: save.Scope, Outcome: "private-error"})
+	w := httptest.NewRecorder()
+	front.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	text := w.Body.String()
+	for _, sample := range []string{
+		`harness_project_document_catalogs_total{outcome="cache_hit"} 3`,
+		`harness_project_document_catalogs_total{outcome="missing"} 2`,
+		`harness_project_document_index_writes_total{operation="backfill",outcome="partial"} 1`,
+		`harness_project_document_index_writes_total{operation="backfill",outcome="rejected"} 1`,
+		`harness_project_document_index_writes_total{operation="backfill",outcome="indexed"} 1`,
+	} {
+		if !strings.Contains(text, "\n"+sample+"\n") {
+			t.Errorf("missing metric: %s", sample)
+		}
+	}
+	for _, private := range []string{"private", h.p.ID, string(h.p.JWT), h.kid} {
+		if strings.Contains(text, private) {
+			t.Fatal("metrics exposed private data")
+		}
+	}
+}
+
+func TestFirstProjectListingCanResealButCannotSubstituteADocument(t *testing.T) {
+	for _, replace := range []bool{false, true} {
+		h := newRowsHarness(t)
+		h.cp.CurrentKeyID = h.kid
+		ctx := t.Context()
+		const id = "trip/notes"
+		seed := func(revision int64, text string) {
+			h.cp.SetBlob("project_document", id, cpstub.Blob{ETag: revision,
+				Body: sealLegacyV0(t, h.key, []byte(`{"filename":"notes.txt","content":"`+text+`"}`))})
+		}
+		seed(1, "Rome")
+		snapshot, err := h.store.ProjectSnapshot(ctx, h.p, "trip")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if replace {
+			seed(2, "Oslo")
+		}
+		entries, err := h.store.ProjectDocumentSummaries(ctx, h.p, h.key, snapshot)
+		if replace {
+			if !errors.Is(err, ErrDocumentChanged) || len(entries) != 0 {
+				t.Fatalf("a replacement resealed during the read was accepted: %v", err)
+			}
+			continue
+		}
+		if err != nil || len(entries) != 1 || entries[0].etag != "2" {
+			t.Fatalf("first listing after reseal: entries=%d, err=%v", len(entries), err)
+		}
+		doc, err := h.store.OpenProjectDocument(ctx, h.p, h.key, entries[0])
+		if err != nil || doc.Content != "Rome" || len(h.stored("project_document", id).DocumentCard) == 0 {
+			t.Fatalf("resealed document was not readable and indexed: %v", err)
+		}
+	}
+}
 
 func TestProjectCatalogRequiresTheSameKeyAndRevision(t *testing.T) {
 	h := newRowsHarness(t)
