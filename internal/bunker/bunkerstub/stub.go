@@ -703,7 +703,7 @@ func (x *session) Files(ctx context.Context, chatID string) (map[string]int64, e
 	return listed, nil
 }
 
-func (x *session) ProjectFiles(ctx context.Context, projectKey string) (map[string]map[string]int64, error) {
+func (x *session) ProjectFiles(ctx context.Context, projectKey string, versions ...string) (map[string]map[string]int64, error) {
 	x.stub.mu.Lock()
 	defer x.stub.mu.Unlock()
 	b, err := x.open(ctx, Call{Op: "ProjectFiles", Path: projectKey})
@@ -713,8 +713,16 @@ func (x *session) ProjectFiles(ctx context.Context, projectKey string) (map[stri
 	if err := bunker.CheckCacheKey(projectKey); err != nil {
 		return nil, err
 	}
+	for _, version := range versions {
+		if err := bunker.CheckCacheKey(version); err != nil {
+			return nil, err
+		}
+	}
 	out := map[string]map[string]int64{}
 	for ver, files := range b.projects[projectKey] {
+		if len(versions) != 0 && !slices.Contains(versions, ver) {
+			continue
+		}
 		byName := make(map[string]int64, len(files))
 		for name, data := range files {
 			byName[name] = int64(len(data))
